@@ -206,8 +206,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): GlideConfig {
       : projectConfig.allowedUsers?.length
         ? projectConfig.allowedUsers
         : [projectConfig.projectOwner],
-    codexModel: env.GLIDE_CODEX_MODEL,
+    codexModel: env.GLIDE_CODEX_MODEL ?? "gpt-5.3-codex",
     codexProfile: env.GLIDE_CODEX_PROFILE,
+    codexReasoningEffort: env.GLIDE_CODEX_REASONING_EFFORT ?? "medium",
     codexSearch: env.GLIDE_CODEX_SEARCH === "1"
   };
 }

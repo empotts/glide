@@ -51,15 +51,25 @@ class FakeSetupGitHub implements GitHubPort {
     return [];
   }
 
+  async getPullRequestState(): Promise<"open" | "closed" | "merged"> {
+    return "open";
+  }
+
   async postIssueComment(): Promise<number> {
     return 1;
   }
+
+  async updateIssueComment(): Promise<void> {}
+
+  async closePullRequest(): Promise<void> {}
 
   async createOrFindDraftPr(): Promise<PullRequestRef> {
     return { number: 1, url: "https://example.com/pr/1", title: "Draft", isDraft: true };
   }
 
-  async postPullRequestComment(): Promise<void> {}
+  async postPullRequestComment(): Promise<number> {
+    return 1;
+  }
 
   async updateProjectStatus(_item: RunRecord, _status: string): Promise<void> {}
 }
@@ -247,6 +257,39 @@ test("setup stops early when project scope is missing", async () => {
 
   assert.equal(result.ok, false);
   assert.ok(result.lines.some((line) => line.includes("Missing project scope")));
+
+  fs.rmSync(tempDir, { recursive: true, force: true });
+});
+
+test("setup succeeds when Blocked status is absent", async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "glide-setup-"));
+  const baseDir = path.join(tempDir, "repos");
+  const snapshot = makeSnapshot();
+  delete snapshot.statusOptionIds.Blocked;
+  for (const item of snapshot.items) {
+    delete item.statusOptionIds.Blocked;
+  }
+
+  const git = new FakeSetupGit();
+  const existingRepoPath = path.join(baseDir, "velorank");
+  const otherRepoPath = path.join(baseDir, "glide");
+  git.candidates.set("empotts/velorank", [existingRepoPath]);
+  git.candidates.set("empotts/glide", [otherRepoPath]);
+  git.matchingPaths.add(path.resolve(existingRepoPath));
+  git.matchingPaths.add(path.resolve(otherRepoPath));
+
+  const wizard = new SetupWizard(
+    new FakeSetupGitHub(snapshot),
+    git,
+    new FakePrompter(["empotts", "1", baseDir, "empotts"]),
+    {},
+    tempDir
+  );
+
+  const result = await wizard.run();
+
+  assert.equal(result.ok, true);
+  assert.ok(result.lines.some((line) => line.includes("Optional status missing: Blocked")));
 
   fs.rmSync(tempDir, { recursive: true, force: true });
 });

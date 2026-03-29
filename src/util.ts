@@ -59,6 +59,7 @@ export function parseCommand(body: string) {
     .filter(Boolean);
 
   for (const line of lines) {
+    if (line === "/glide close") return { name: "close" as const };
     if (line === "/glide pause") return { name: "pause" as const };
     if (line === "/glide resume") return { name: "resume" as const };
     if (line === "/glide retry") return { name: "retry" as const };

@@ -6,10 +6,25 @@ Glide is a local daemon that uses GitHub Projects, issues, and pull requests as 
 
 - Move an issue to `Ready`: Glide generates a plan and posts it on the issue.
 - Move that issue to `In progress`: Glide starts local development with `codex`.
-- When coding finishes: Glide opens or updates a draft PR and moves the card to `In review`.
+- When coding finishes: Glide opens or updates a PR that is ready for review. You move the card to `In review` yourself.
 - Add issue comments, PR comments, or review comments: Glide can pick up feedback and do another coding pass.
 
 GitHub stays the source of truth. Glide stores only local runtime state and local repo mappings.
+
+## Where to leave feedback
+
+Use the GitHub issue for planning feedback:
+
+- When Glide posts the plan on the issue, reply on that issue thread.
+- Use `/glide revise <instruction>` on the issue to ask Glide to update the plan.
+- General issue comments from allowed users are also included as coding feedback once work starts.
+
+Use the open PR for implementation feedback:
+
+- Leave top-level PR comments on the open PR when you want follow-up changes after the first coding pass.
+- Leave inline review comments on changed files when you want Glide to address specific code-level feedback.
+- Glide reads both PR conversation comments and PR review comments from open PRs and can queue another coding run from them.
+- If you close a PR without merging it, Glide detaches that PR from the run. To restart from planning, move the ticket back to `Ready`.
 
 ## Why local repo paths still matter
 
@@ -124,7 +139,10 @@ Supported overrides:
 - `GLIDE_ALLOWED_USERS`
 - `GLIDE_CODEX_MODEL`
 - `GLIDE_CODEX_PROFILE`
+- `GLIDE_CODEX_REASONING_EFFORT`
 - `GLIDE_CODEX_SEARCH=1`
+
+Glide defaults to `gpt-5.3-codex` with `medium` reasoning effort unless you override it.
 
 Legacy fallback is still supported if no config file exists:
 
@@ -158,17 +176,28 @@ Your Project `Status` field should include:
 - `Ready`
 - `In progress`
 - `In review`
-- `Blocked`
 - `Done`
+
+`Blocked` is optional. Glide will recognize it if you use it, but it is not required for setup to pass.
 
 ## Issue commands
 
 Use these in the issue thread:
 
+- `/glide close`
 - `/glide revise <instruction>`
 - `/glide pause`
 - `/glide resume`
 - `/glide retry`
+
+Planning edits belong on the issue thread, not the PR.
+
+`/glide close` closes the linked PR, moves the Project item back to `Ready`, and lets Glide start a fresh planning pass from there.
+
+Implementation edits after a PR exists can be left either:
+
+- as normal comments on the PR conversation
+- as inline review comments on the PR diff
 
 ## Troubleshooting
 

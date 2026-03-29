@@ -40,6 +40,7 @@ export interface GlideConfig {
   allowedUsers: string[];
   codexModel?: string;
   codexProfile?: string;
+  codexReasoningEffort?: string;
   codexSearch: boolean;
 }
 
@@ -92,6 +93,8 @@ export interface PullRequestRef {
   isDraft: boolean;
 }
 
+export type PullRequestState = "open" | "closed" | "merged";
+
 export interface WorktreeInfo {
   branchName: string;
   worktreePath: string;
@@ -107,7 +110,9 @@ export interface RunRecord {
   statusOptionIds: Record<string, string>;
   phase: RunPhase;
   planBody?: string;
+  planCommentId?: number;
   latestSummary?: string;
+  needsReplanOnReady?: boolean;
   branchName?: string;
   worktreePath?: string;
   baseBranch?: string;
@@ -154,14 +159,17 @@ export interface GitHubPort {
   listIssueComments(issue: IssueRef): Promise<IssueComment[]>;
   listPullRequestComments(pr: PullRequestRef, issue: IssueRef): Promise<IssueComment[]>;
   listReviewComments(pr: PullRequestRef, issue: IssueRef): Promise<ReviewComment[]>;
+  getPullRequestState(pr: PullRequestRef, issue: IssueRef): Promise<PullRequestState>;
   postIssueComment(issue: IssueRef, body: string): Promise<number>;
+  updateIssueComment(issue: IssueRef, commentId: number, body: string): Promise<void>;
+  closePullRequest(pr: PullRequestRef, issue: IssueRef): Promise<void>;
   createOrFindDraftPr(
     issue: IssueRef,
     branchName: string,
     baseBranch: string,
     body: string
   ): Promise<PullRequestRef>;
-  postPullRequestComment(pr: PullRequestRef, issue: IssueRef, body: string): Promise<void>;
+  postPullRequestComment(pr: PullRequestRef, issue: IssueRef, body: string): Promise<number>;
   updateProjectStatus(item: ProjectItemSnapshot | RunRecord, status: string): Promise<void>;
 }
 

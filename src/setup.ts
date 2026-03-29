@@ -14,7 +14,7 @@ import type {
 } from "./types.js";
 import { repoKey, statusMatches } from "./util.js";
 
-const EXPECTED_STATUSES = ["Ready", "In progress", "In review", "Blocked", "Done"] as const;
+const REQUIRED_STATUSES = ["Ready", "In progress", "In review", "Done"] as const;
 
 export interface SetupPrompter {
   ask(prompt: string, defaultValue?: string): Promise<string>;
@@ -228,12 +228,15 @@ export class SetupWizard {
       });
       const reposOnBoard = boardRepos(snapshot);
       const statuses = Object.keys(snapshot.statusOptionIds).sort();
-      const missingStatuses = EXPECTED_STATUSES.filter(
+      const missingStatuses = REQUIRED_STATUSES.filter(
         (status) => !statuses.some((option) => statusMatches(option, status))
       );
 
       lines.push(`OK  Project access: loaded ${projectOwner}#${projectNumber} with ${snapshot.items.length} issue item(s).`);
       lines.push(`INFO  Project statuses: ${statuses.join(", ") || "(none found)"}`);
+      if (!statuses.some((option) => statusMatches(option, "Blocked"))) {
+        lines.push("INFO  Optional status missing: Blocked");
+      }
       lines.push(
         `INFO  Board repos: ${reposOnBoard.map((repo) => repoKey(repo.owner, repo.repo)).join(", ") || "(no issue items found)"}`
       );

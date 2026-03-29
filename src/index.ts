@@ -20,7 +20,12 @@ async function run() {
     const engine = new GlideEngine(
       config,
       new GhGitHubClient(),
-      new CodexClient(config.codexModel, config.codexProfile, config.codexSearch),
+      new CodexClient(
+        config.codexModel,
+        config.codexProfile,
+        config.codexReasoningEffort,
+        config.codexSearch
+      ),
       new GitClient(config.worktreesRoot)
     );
     const result = await engine.doctor();
@@ -52,7 +57,12 @@ async function run() {
     const engine = new GlideEngine(
       config,
       new GhGitHubClient(),
-      new CodexClient(config.codexModel, config.codexProfile, config.codexSearch),
+      new CodexClient(
+        config.codexModel,
+        config.codexProfile,
+        config.codexReasoningEffort,
+        config.codexSearch
+      ),
       new GitClient(config.worktreesRoot)
     );
     const state = await stateStore.load();
@@ -69,7 +79,12 @@ async function run() {
     const engine = new GlideEngine(
       config,
       new GhGitHubClient(),
-      new CodexClient(config.codexModel, config.codexProfile, config.codexSearch),
+      new CodexClient(
+        config.codexModel,
+        config.codexProfile,
+        config.codexReasoningEffort,
+        config.codexSearch
+      ),
       new GitClient(config.worktreesRoot)
     );
     const rawIssueKey = process.argv[3];
@@ -90,7 +105,12 @@ async function run() {
     const engine = new GlideEngine(
       config,
       new GhGitHubClient(),
-      new CodexClient(config.codexModel, config.codexProfile, config.codexSearch),
+      new CodexClient(
+        config.codexModel,
+        config.codexProfile,
+        config.codexReasoningEffort,
+        config.codexSearch
+      ),
       new GitClient(config.worktreesRoot)
     );
     console.log(`Glide daemon started. Polling every ${config.pollIntervalSeconds}s.`);

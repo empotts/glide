@@ -6,8 +6,16 @@ import path from "node:path";
 
 import { getConfigPath, loadConfig, readConfigFile, writeConfigFile } from "./config.js";
 
+function missingConfigPath() {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "glide-config-missing-"));
+  const configPath = path.join(tempDir, "config.json");
+  fs.rmSync(tempDir, { recursive: true, force: true });
+  return configPath;
+}
+
 test("loadConfig parses shared project env shape", () => {
   const config = loadConfig({
+    GLIDE_CONFIG_PATH: missingConfigPath(),
     GLIDE_PROJECT_JSON: JSON.stringify({
       projectOwner: "empotts",
       projectNumber: 1,
@@ -22,6 +30,8 @@ test("loadConfig parses shared project env shape", () => {
   assert.equal(config.project.projectOwner, "empotts");
   assert.equal(config.project.repos.length, 2);
   assert.equal(config.project.repos[1].repo, "glide");
+  assert.equal(config.codexModel, "gpt-5.3-codex");
+  assert.equal(config.codexReasoningEffort, "medium");
 });
 
 test("loadConfig reads .glide/config.json before env project config and keeps env runtime overrides", () => {
@@ -53,6 +63,8 @@ test("loadConfig reads .glide/config.json before env project config and keeps en
     assert.equal(config.project.repos[0].repo, "velorank");
     assert.equal(config.pollIntervalSeconds, 15);
     assert.deepEqual(config.allowedUsers, ["empotts"]);
+    assert.equal(config.codexModel, "gpt-5.3-codex");
+    assert.equal(config.codexReasoningEffort, "medium");
   } finally {
     process.chdir(previousCwd);
     fs.rmSync(tempDir, { recursive: true, force: true });
@@ -61,6 +73,7 @@ test("loadConfig reads .glide/config.json before env project config and keeps en
 
 test("loadConfig accepts legacy GLIDE_PROJECTS_JSON when all entries share one project", () => {
   const config = loadConfig({
+    GLIDE_CONFIG_PATH: missingConfigPath(),
     GLIDE_PROJECTS_JSON: JSON.stringify([
       {
         owner: "empotts",
@@ -81,12 +94,15 @@ test("loadConfig accepts legacy GLIDE_PROJECTS_JSON when all entries share one p
 
   assert.equal(config.project.projectNumber, 1);
   assert.equal(config.project.repos.length, 2);
+  assert.equal(config.codexModel, "gpt-5.3-codex");
+  assert.equal(config.codexReasoningEffort, "medium");
 });
 
 test("loadConfig rejects legacy config that points at multiple projects", () => {
   assert.throws(
     () =>
       loadConfig({
+        GLIDE_CONFIG_PATH: missingConfigPath(),
         GLIDE_PROJECTS_JSON: JSON.stringify([
           {
             owner: "empotts",

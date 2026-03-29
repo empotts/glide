@@ -1,7 +1,13 @@
 import type { CodexPort, DoctorCheck, IssueRef } from "./types.js";
 import { hasCommand, runCommand } from "./util.js";
 
-function buildCommonArgs(repoPath: string, model?: string, profile?: string, enableSearch?: boolean) {
+function buildCommonArgs(
+  repoPath: string,
+  model?: string,
+  profile?: string,
+  reasoningEffort?: string,
+  enableSearch?: boolean
+) {
   const args = ["exec", "-C", repoPath, "-s", "workspace-write"];
 
   if (profile) {
@@ -10,6 +16,10 @@ function buildCommonArgs(repoPath: string, model?: string, profile?: string, ena
 
   if (model) {
     args.push("-m", model);
+  }
+
+  if (reasoningEffort) {
+    args.push("-c", `model_reasoning_effort="${reasoningEffort}"`);
   }
 
   void enableSearch;
@@ -21,6 +31,7 @@ export class CodexClient implements CodexPort {
   constructor(
     private readonly model?: string,
     private readonly profile?: string,
+    private readonly reasoningEffort?: string,
     private readonly enableSearch = false
   ) {}
 
@@ -58,7 +69,7 @@ Keep it concise and implementation-oriented.
 `.trim();
 
     const { stdout } = await runCommand("codex", [
-      ...buildCommonArgs(repoPath, this.model, this.profile, this.enableSearch),
+      ...buildCommonArgs(repoPath, this.model, this.profile, this.reasoningEffort, this.enableSearch),
       prompt
     ]);
 
@@ -93,7 +104,7 @@ Return markdown with exactly these sections:
 `.trim();
 
     const { stdout } = await runCommand("codex", [
-      ...buildCommonArgs(repoPath, this.model, this.profile, this.enableSearch),
+      ...buildCommonArgs(repoPath, this.model, this.profile, this.reasoningEffort, this.enableSearch),
       prompt
     ]);
 

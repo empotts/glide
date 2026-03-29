@@ -41,8 +41,11 @@ class FakeGitHub implements GitHubPort {
   issueComments: Record<string, IssueComment[]> = {};
   prComments: Record<string, IssueComment[]> = {};
   reviewComments: Record<string, ReviewComment[]> = {};
+  prStates: Record<string, "open" | "closed" | "merged"> = {};
   issuePosts: string[] = [];
+  issueUpdates: Array<{ commentId: number; body: string }> = [];
   prPosts: string[] = [];
+  closedPrs: number[] = [];
   movedStatuses: string[] = [];
 
   constructor(snapshot?: ProjectSnapshot) {
@@ -99,17 +102,31 @@ class FakeGitHub implements GitHubPort {
     return this.reviewComments[String(pr.number)] ?? [];
   }
 
+  async getPullRequestState(pr: PullRequestRef): Promise<"open" | "closed" | "merged"> {
+    return this.prStates[String(pr.number)] ?? "open";
+  }
+
   async postIssueComment(_issue: IssueRef, body: string): Promise<number> {
     this.issuePosts.push(body);
     return this.issuePosts.length;
+  }
+
+  async updateIssueComment(_issue: IssueRef, commentId: number, body: string): Promise<void> {
+    this.issueUpdates.push({ commentId, body });
+  }
+
+  async closePullRequest(pr: PullRequestRef): Promise<void> {
+    this.closedPrs.push(pr.number);
+    this.prStates[String(pr.number)] = "closed";
   }
 
   async createOrFindDraftPr(): Promise<PullRequestRef> {
     return { number: 44, url: "https://example.com/pr/44", title: "Draft", isDraft: true };
   }
 
-  async postPullRequestComment(_pr: PullRequestRef, _issue: IssueRef, body: string): Promise<void> {
+  async postPullRequestComment(_pr: PullRequestRef, _issue: IssueRef, body: string): Promise<number> {
     this.prPosts.push(body);
+    return 100 + this.prPosts.length;
   }
 
   async updateProjectStatus(_item: any, status: string): Promise<void> {
@@ -170,6 +187,8 @@ function makeConfig(): GlideConfig {
     statePath: "/tmp/glide.json",
     worktreesRoot: "/tmp/worktrees",
     allowedUsers: ["empotts"],
+    codexModel: "gpt-5.3-codex",
+    codexReasoningEffort: "medium",
     codexSearch: false
   };
 }
@@ -187,6 +206,7 @@ test("sync detects Ready and posts one plan for a mapped repo", async () => {
   assert.equal(result.summary.runsCreated, 1);
   assert.equal(Object.keys(result.state.runs).length, 1);
   assert.equal(result.state.runs["empotts/foo#12"].phase, "planned");
+  assert.equal(result.state.runs["empotts/foo#12"].planCommentId, 1);
   assert.equal(github.issuePosts.length, 1);
 });
 
@@ -258,7 +278,7 @@ test("moving to In Progress queues and completes coding without approval", async
   assert.equal(afterMove.summary.codingQueued, 1);
   assert.equal(afterMove.summary.codingRunsCompleted, 1);
   assert.equal(afterMove.state.runs["empotts/foo#12"].phase, "review_ready");
-  assert.deepEqual(github.movedStatuses, ["In Review"]);
+  assert.deepEqual(github.movedStatuses, []);
   assert.equal(github.prPosts.length, 1);
 });
 
@@ -280,7 +300,37 @@ test("revise posts a new plan and does not start coding", async () => {
 
   assert.equal(revised.state.runs["empotts/foo#12"].phase, "planned");
   assert.equal(revised.summary.codingRunsCompleted, 0);
-  assert.equal(github.issuePosts.length, 2);
+  assert.equal(github.issuePosts.length, 1);
+  assert.equal(github.issueUpdates.length, 1);
+  assert.equal(github.issueUpdates[0]?.commentId, 1);
+});
+
+test("revise falls back to updating the latest existing Glide plan comment", async () => {
+  const github = new FakeGitHub();
+  const engine = new GlideEngine(makeConfig(), github, new FakeCodex(), new FakeGit());
+
+  const initial = await engine.syncOnce(emptyState());
+  delete initial.state.runs["empotts/foo#12"].planCommentId;
+  github.issueComments["empotts/foo#12"] = [
+    {
+      id: 1,
+      author: "empotts",
+      body: "## Glide Plan\n\nOld plan",
+      createdAt: "2026-03-29T12:00:00.000Z"
+    },
+    {
+      id: 31,
+      author: "empotts",
+      body: "/glide revise focus on the API boundary first",
+      createdAt: "2026-03-29T12:10:00.000Z"
+    }
+  ];
+
+  const revised = await engine.syncOnce(initial.state);
+
+  assert.equal(revised.state.runs["empotts/foo#12"].planCommentId, 1);
+  assert.equal(github.issueUpdates.length, 1);
+  assert.equal(github.issueUpdates[0]?.commentId, 1);
 });
 
 test("new open PR comments queue a follow-up coding run", async () => {
@@ -293,7 +343,7 @@ test("new open PR comments queue a follow-up coding run", async () => {
 
   github.prComments["44"] = [
     {
-      id: 91,
+      id: 191,
       author: "empotts",
       body: "Please address the review notes around validation.",
       createdAt: "2026-03-28T12:30:00.000Z"
@@ -305,6 +355,89 @@ test("new open PR comments queue a follow-up coding run", async () => {
   assert.equal(rerun.summary.codingQueued, 1);
   assert.equal(rerun.summary.codingRunsCompleted, 1);
   assert.equal(rerun.state.runs["empotts/foo#12"].phase, "review_ready");
+});
+
+test("glide ignores its own newly-posted PR summary comment on the next sync", async () => {
+  const github = new FakeGitHub();
+  const engine = new GlideEngine(makeConfig(), github, new FakeCodex(), new FakeGit());
+
+  const planned = await engine.syncOnce(emptyState());
+  github.snapshot.items[0].status = "In Progress";
+  const coded = await engine.syncOnce(planned.state);
+
+  github.prComments["44"] = [
+    {
+      id: 101,
+      author: "empotts",
+      body: github.prPosts[0] ?? "Linked issue:\n\n## Glide Summary",
+      createdAt: "2026-03-29T20:15:00.000Z"
+    }
+  ];
+
+  const next = await engine.syncOnce(coded.state);
+
+  assert.equal(next.summary.codingQueued, 0);
+  assert.equal(next.summary.codingRunsCompleted, 0);
+  assert.equal(next.state.runs["empotts/foo#12"].lastProcessedPrCommentId, 101);
+});
+
+test("closed PR detaches from the run and waits for Ready before replanning", async () => {
+  const github = new FakeGitHub();
+  const engine = new GlideEngine(makeConfig(), github, new FakeCodex(), new FakeGit());
+
+  const planned = await engine.syncOnce(emptyState());
+  github.snapshot.items[0].status = "In Progress";
+  const coded = await engine.syncOnce(planned.state);
+
+  github.prStates["44"] = "closed";
+  github.snapshot.items[0].status = "In review";
+  const detached = await engine.syncOnce(coded.state);
+
+  assert.equal(detached.state.runs["empotts/foo#12"].pullRequest, undefined);
+  assert.equal(detached.state.runs["empotts/foo#12"].phase, "idle");
+  assert.equal(detached.state.runs["empotts/foo#12"].needsReplanOnReady, true);
+
+  github.snapshot.items[0].status = "In progress";
+  const stillWaiting = await engine.syncOnce(detached.state);
+
+  assert.equal(stillWaiting.summary.runsCreated, 0);
+  assert.equal(stillWaiting.summary.codingQueued, 0);
+  assert.equal(stillWaiting.state.runs["empotts/foo#12"].phase, "idle");
+
+  github.snapshot.items[0].status = "Ready";
+  const replanned = await engine.syncOnce(stillWaiting.state);
+
+  assert.equal(replanned.summary.runsCreated, 1);
+  assert.equal(replanned.state.runs["empotts/foo#12"].phase, "planned");
+  assert.equal(replanned.state.runs["empotts/foo#12"].pullRequest, undefined);
+  assert.equal(replanned.state.runs["empotts/foo#12"].needsReplanOnReady, false);
+});
+
+test("glide close closes the PR and sends the ticket back to Ready", async () => {
+  const github = new FakeGitHub();
+  const engine = new GlideEngine(makeConfig(), github, new FakeCodex(), new FakeGit());
+
+  const planned = await engine.syncOnce(emptyState());
+  github.snapshot.items[0].status = "In Progress";
+  const coded = await engine.syncOnce(planned.state);
+
+  github.issueComments["empotts/foo#12"] = [
+    {
+      id: 101,
+      author: "empotts",
+      body: "/glide close",
+      createdAt: "2026-03-29T13:00:00.000Z"
+    }
+  ];
+  github.snapshot.items[0].status = "In review";
+
+  const closed = await engine.syncOnce(coded.state);
+
+  assert.deepEqual(github.closedPrs, [44]);
+  assert.deepEqual(github.movedStatuses, ["Ready"]);
+  assert.equal(closed.state.runs["empotts/foo#12"].pullRequest, undefined);
+  assert.equal(closed.state.runs["empotts/foo#12"].phase, "idle");
+  assert.equal(closed.state.runs["empotts/foo#12"].needsReplanOnReady, true);
 });
 
 test("unmapped repo is reported and skipped without blocking mapped items", async () => {

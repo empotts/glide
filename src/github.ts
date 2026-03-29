@@ -6,6 +6,7 @@ import type {
   ProjectItemSnapshot,
   ProjectSnapshot,
   PullRequestRef,
+  PullRequestState,
   ReviewComment,
   RunRecord,
   WatchedProjectConfig
@@ -307,6 +308,17 @@ export class GhGitHubClient implements GitHubPort {
     }));
   }
 
+  async getPullRequestState(pr: PullRequestRef, issue: IssueRef): Promise<PullRequestState> {
+    const { stdout } = await runCommand("gh", ["api", `repos/${issue.owner}/${issue.repo}/pulls/${pr.number}`]);
+    const parsed = JSON.parse(stdout) as { state?: string; merged_at?: string | null };
+
+    if (parsed.merged_at) {
+      return "merged";
+    }
+
+    return parsed.state === "open" ? "open" : "closed";
+  }
+
   async postIssueComment(issue: IssueRef, body: string): Promise<number> {
     const { stdout } = await runCommand("gh", [
       "api",
@@ -318,6 +330,21 @@ export class GhGitHubClient implements GitHubPort {
     ]);
     const parsed = JSON.parse(stdout) as { id: number };
     return parsed.id;
+  }
+
+  async updateIssueComment(issue: IssueRef, commentId: number, body: string): Promise<void> {
+    await runCommand("gh", [
+      "api",
+      `repos/${issue.owner}/${issue.repo}/issues/comments/${commentId}`,
+      "-X",
+      "PATCH",
+      "-f",
+      `body=${body}`
+    ]);
+  }
+
+  async closePullRequest(pr: PullRequestRef, issue: IssueRef): Promise<void> {
+    await runCommand("gh", ["pr", "close", String(pr.number), "--repo", `${issue.owner}/${issue.repo}`]);
   }
 
   async createOrFindDraftPr(
@@ -355,7 +382,7 @@ export class GhGitHubClient implements GitHubPort {
       };
     }
 
-    const title = `Draft: ${issue.title}`;
+    const title = issue.title;
     const created = await runCommand("gh", [
       "pr",
       "create",
@@ -365,7 +392,6 @@ export class GhGitHubClient implements GitHubPort {
       branchName,
       "--base",
       baseBranch,
-      "--draft",
       "--title",
       title,
       "--body",
@@ -378,12 +404,12 @@ export class GhGitHubClient implements GitHubPort {
       number: Number(url.split("/").pop()),
       url,
       title,
-      isDraft: true
+      isDraft: false
     };
   }
 
-  async postPullRequestComment(pr: PullRequestRef, issue: IssueRef, body: string): Promise<void> {
-    await runCommand("gh", [
+  async postPullRequestComment(pr: PullRequestRef, issue: IssueRef, body: string): Promise<number> {
+    const { stdout } = await runCommand("gh", [
       "api",
       `repos/${issue.owner}/${issue.repo}/issues/${pr.number}/comments`,
       "-X",
@@ -391,6 +417,8 @@ export class GhGitHubClient implements GitHubPort {
       "-f",
       `body=${body}`
     ]);
+    const parsed = JSON.parse(stdout) as { id: number };
+    return parsed.id;
   }
 
   async updateProjectStatus(item: ProjectItemSnapshot | RunRecord, status: string): Promise<void> {

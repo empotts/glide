@@ -24,6 +24,7 @@ function renderPlanComment(planBody: string) {
     planBody,
     "",
     "Commands:",
+    "- `/glide close`",
     "- `/glide revise <instruction>`",
     "- `/glide pause`",
     "- `/glide resume`",
@@ -49,7 +50,20 @@ function renderPrComment(issue: IssueRef, summary: string) {
     "",
     "## Glide Summary",
     "",
-    summary
+    summary,
+    "",
+    "## Glide Commands",
+    "",
+    "Run these on the linked issue thread:",
+    "- `/glide close`",
+    "- `/glide revise <instruction>`",
+    "- `/glide pause`",
+    "- `/glide resume`",
+    "- `/glide retry`",
+    "",
+    "PR feedback also works here:",
+    "- Leave a normal PR comment for follow-up work",
+    "- Leave inline review comments on the diff for targeted fixes"
   ].join("\n");
 }
 
@@ -59,6 +73,11 @@ function summarizeFeedback(feedback: string[]) {
   }
 
   return `\n\nRecent feedback being addressed:\n${feedback.map((entry) => `- ${entry}`).join("\n")}`;
+}
+
+function findLatestPlanCommentId(comments: IssueComment[]) {
+  const planComments = comments.filter((comment) => comment.body.startsWith("## Glide Plan"));
+  return planComments.length ? planComments[planComments.length - 1].id : undefined;
 }
 
 export class GlideEngine {
@@ -110,14 +129,18 @@ export class GlideEngine {
         lines.push(`      Add them to ${this.config.configPath} before running the daemon.`);
       }
 
-      const expectedStatuses = ["Ready", "In progress", "In review", "Blocked", "Done"];
-      const missingStatuses = expectedStatuses.filter(
+      const requiredStatuses = ["Ready", "In progress", "In review", "Done"];
+      const missingStatuses = requiredStatuses.filter(
         (status) => !statusOptions.some((option) => statusMatches(option, status))
       );
 
       if (missingStatuses.length) {
         ok = false;
         lines.push(`FAIL  Missing status options: ${missingStatuses.join(", ")}`);
+      }
+
+      if (!statusOptions.some((option) => statusMatches(option, "Blocked"))) {
+        lines.push("INFO  Optional status missing: Blocked");
       }
     } catch (error) {
       ok = false;
@@ -204,6 +227,7 @@ export class GlideEngine {
         try {
           const delta = await this.processInputs(state, run, item);
           summary.codingQueued += delta.codingQueued;
+          run = state.runs[key];
         } catch (error) {
           summary.failures.push(
             `Failed to process inputs for ${key}: ${
@@ -215,9 +239,27 @@ export class GlideEngine {
 
       if (
         run &&
+        run.needsReplanOnReady &&
+        statusMatches(item.status, "Ready") &&
+        !statusMatches(previous?.lastStatus ?? "", "Ready")
+      ) {
+        try {
+          await this.startPlanning(state, item, repo);
+          summary.runsCreated += 1;
+          run = state.runs[key];
+        } catch (error) {
+          summary.failures.push(
+            `Failed to restart planning for ${key}: ${error instanceof Error ? error.message : "unknown error"}`
+          );
+        }
+      }
+
+      if (
+        run &&
         statusMatches(item.status, "In Progress") &&
         !statusMatches(previous?.lastStatus ?? "", "In Progress") &&
-        run.phase !== "paused"
+        run.phase !== "paused" &&
+        !run.needsReplanOnReady
       ) {
         if (!state.pendingCodingQueue.includes(run.issueKey)) {
           state.pendingCodingQueue.push(run.issueKey);
@@ -275,7 +317,7 @@ export class GlideEngine {
 
     const comments = await this.github.listIssueComments(item.issue);
     const planBody = await this.codex.generatePlan(item.issue, repo.localPath);
-    await this.github.postIssueComment(item.issue, renderPlanComment(planBody));
+    const planCommentId = await this.github.postIssueComment(item.issue, renderPlanComment(planBody));
     const key = issueKey(item.issue.owner, item.issue.repo, item.issue.number);
 
     state.runs[key] = {
@@ -287,6 +329,8 @@ export class GlideEngine {
       statusOptionIds: item.statusOptionIds,
       phase: "planned",
       planBody,
+      planCommentId,
+      needsReplanOnReady: false,
       lastProcessedIssueCommentId: maxCommentId(comments),
       lastProcessedPrCommentId: 0,
       lastProcessedReviewCommentId: 0,
@@ -326,11 +370,17 @@ export class GlideEngine {
           },
           this.mustFindRepo(run.issue).localPath
         );
+        const planCommentId = run.planCommentId ?? findLatestPlanCommentId(comments);
         run.phase = "planned";
         run.planBody = planBody;
+        run.planCommentId = planCommentId;
         state.pendingCodingQueue = state.pendingCodingQueue.filter((issueKey) => issueKey !== run.issueKey);
         run.updatedAt = nowIso();
-        await this.github.postIssueComment(run.issue, renderPlanComment(planBody));
+        if (planCommentId) {
+          await this.github.updateIssueComment(run.issue, planCommentId, renderPlanComment(planBody));
+        } else {
+          run.planCommentId = await this.github.postIssueComment(run.issue, renderPlanComment(planBody));
+        }
         if (statusMatches(item.status, "In Progress") && !state.pendingCodingQueue.includes(run.issueKey)) {
           state.pendingCodingQueue.push(run.issueKey);
           codingQueued += 1;
@@ -340,6 +390,23 @@ export class GlideEngine {
 
       if (command.name === "pause") {
         run.phase = "paused";
+        run.updatedAt = nowIso();
+        state.pendingCodingQueue = state.pendingCodingQueue.filter((issueKey) => issueKey !== run.issueKey);
+        continue;
+      }
+
+      if (command.name === "close") {
+        if (run.pullRequest) {
+          await this.github.closePullRequest(run.pullRequest, run.issue);
+        }
+
+        await this.github.updateProjectStatus(item, "Ready");
+        run.pullRequest = undefined;
+        run.phase = "idle";
+        run.needsReplanOnReady = true;
+        run.latestSummary = undefined;
+        run.lastProcessedPrCommentId = 0;
+        run.lastProcessedReviewCommentId = 0;
         run.updatedAt = nowIso();
         state.pendingCodingQueue = state.pendingCodingQueue.filter((issueKey) => issueKey !== run.issueKey);
         continue;
@@ -366,6 +433,19 @@ export class GlideEngine {
     }
 
     if (run.pullRequest) {
+      const prState = await this.github.getPullRequestState(run.pullRequest, run.issue);
+      if (prState !== "open") {
+        run.pullRequest = undefined;
+        run.phase = "idle";
+        run.needsReplanOnReady = prState === "closed";
+        run.latestSummary = undefined;
+        run.lastProcessedPrCommentId = 0;
+        run.lastProcessedReviewCommentId = 0;
+        run.updatedAt = nowIso();
+        state.pendingCodingQueue = state.pendingCodingQueue.filter((issueKey) => issueKey !== run.issueKey);
+        return { codingQueued };
+      }
+
       const prComments = await this.github.listPullRequestComments(run.pullRequest, run.issue);
       for (const comment of prComments) {
         if (comment.id <= run.lastProcessedPrCommentId) {
@@ -450,6 +530,7 @@ export class GlideEngine {
       run.branchName = worktree.branchName;
       run.worktreePath = worktree.worktreePath;
       run.baseBranch = worktree.baseBranch;
+      run.needsReplanOnReady = false;
 
       const summary = await this.codex.implement(run.issue, worktree.worktreePath, run.planBody, feedback);
       await this.git.commitAndPush(project, run.issue, worktree);
@@ -461,18 +542,20 @@ export class GlideEngine {
       );
 
       await this.github.postIssueComment(run.issue, renderIssueCompletionComment(summary, pr.url));
-      await this.github.postPullRequestComment(
+      const postedPrCommentId = await this.github.postPullRequestComment(
         pr,
         run.issue,
         renderPrComment(run.issue, `${summary}${summarizeFeedback(feedback)}`)
       );
-      await this.github.updateProjectStatus(run, "In Review");
 
       run.phase = "review_ready";
       run.pullRequest = pr;
       run.latestSummary = summary;
       run.lastProcessedIssueCommentId = maxCommentId(issueComments);
-      run.lastProcessedPrCommentId = prComments.reduce((max, comment) => Math.max(max, comment.id), 0);
+      run.lastProcessedPrCommentId = Math.max(
+        postedPrCommentId,
+        prComments.reduce((max, comment) => Math.max(max, comment.id), 0)
+      );
       run.lastProcessedReviewCommentId = reviewComments.reduce((max, comment) => Math.max(max, comment.id), 0);
       run.updatedAt = nowIso();
       state.pendingCodingQueue = state.pendingCodingQueue.filter((key) => key !== issueKeyValue);
