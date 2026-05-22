@@ -1,19 +1,29 @@
 #!/usr/bin/env node
 import "dotenv/config";
 
-import path from "node:path";
-
-import { loadConfig } from "./config.js";
+import { getWorktreesRoot, loadConfig } from "./config.js";
 import { CodexClient } from "./codex.js";
 import { GlideEngine } from "./engine.js";
 import { GitClient } from "./git.js";
 import { GhGitHubClient } from "./github.js";
+import { StructuredLogger } from "./logger.js";
 import { ConsolePrompter, SetupWizard } from "./setup.js";
 import { StateStore } from "./state.js";
 import { sleep } from "./util.js";
 
 async function run() {
   const command = process.argv[2] ?? "doctor";
+  const logPath = process.env.GLIDE_LOG_PATH;
+  const logger = new StructuredLogger(logPath);
+  const eventSink = (event: { event: string; message: string; [key: string]: unknown }) => {
+    const { event: eventName, message, ...details } = event;
+    logger.emit({
+      level: "info",
+      event: `orchestrator.${eventName}`,
+      message,
+      ...details
+    });
+  };
 
   if (command === "doctor") {
     const config = loadConfig();
@@ -24,9 +34,11 @@ async function run() {
         config.codexModel,
         config.codexProfile,
         config.codexReasoningEffort,
-        config.codexSearch
+        config.codexSearch,
+        config.workflowPromptTemplate
       ),
-      new GitClient(config.worktreesRoot)
+      new GitClient(config.worktreesRoot),
+      eventSink
     );
     const result = await engine.doctor();
     for (const line of result.lines) {
@@ -40,7 +52,7 @@ async function run() {
     const prompter = new ConsolePrompter();
     const wizard = new SetupWizard(
       new GhGitHubClient(),
-      new GitClient(loadConfigDefaultsWorktreesRoot()),
+      new GitClient(getWorktreesRoot()),
       prompter
     );
     const result = await wizard.run();
@@ -61,13 +73,25 @@ async function run() {
         config.codexModel,
         config.codexProfile,
         config.codexReasoningEffort,
-        config.codexSearch
+        config.codexSearch,
+        config.workflowPromptTemplate
       ),
-      new GitClient(config.worktreesRoot)
+      new GitClient(config.worktreesRoot),
+      eventSink
     );
     const state = await stateStore.load();
     const result = await engine.syncOnce(state);
     await stateStore.save(result.state);
+    logger.emit({
+      level: result.summary.failures.length ? "warn" : "info",
+      event: "sync.completed",
+      message: "Sync loop completed",
+      watchedProjects: result.summary.watchedProjects,
+      runsCreated: result.summary.runsCreated,
+      codingQueued: result.summary.codingQueued,
+      codingRunsCompleted: result.summary.codingRunsCompleted,
+      failures: result.summary.failures
+    });
     console.log(JSON.stringify(result.summary, null, 2));
     process.exitCode = result.summary.failures.length ? 1 : 0;
     return;
@@ -83,9 +107,11 @@ async function run() {
         config.codexModel,
         config.codexProfile,
         config.codexReasoningEffort,
-        config.codexSearch
+        config.codexSearch,
+        config.workflowPromptTemplate
       ),
-      new GitClient(config.worktreesRoot)
+      new GitClient(config.worktreesRoot),
+      eventSink
     );
     const rawIssueKey = process.argv[3];
     if (!rawIssueKey) {
@@ -109,29 +135,40 @@ async function run() {
         config.codexModel,
         config.codexProfile,
         config.codexReasoningEffort,
-        config.codexSearch
+        config.codexSearch,
+        config.workflowPromptTemplate
       ),
-      new GitClient(config.worktreesRoot)
+      new GitClient(config.worktreesRoot),
+      eventSink
     );
-    console.log(`Glide daemon started. Polling every ${config.pollIntervalSeconds}s.`);
+    logger.emit({
+      level: "info",
+      event: "daemon.started",
+      message: "Glide daemon started",
+      pollIntervalSeconds: config.pollIntervalSeconds,
+      maxConcurrency: config.maxConcurrency,
+      workflowPath: config.workflowPath
+    });
 
     while (true) {
       const state = await stateStore.load();
       const result = await engine.syncOnce(state);
       await stateStore.save(result.state);
-      console.log(
-        `[${new Date().toISOString()}] sync complete: ${result.summary.runsCreated} plans, ${result.summary.codingQueued} coding queued, ${result.summary.codingRunsCompleted} coding runs, ${result.summary.failures.length} failures`
-      );
+      logger.emit({
+        level: result.summary.failures.length ? "warn" : "info",
+        event: "sync.completed",
+        message: "Sync loop completed",
+        watchedProjects: result.summary.watchedProjects,
+        runsCreated: result.summary.runsCreated,
+        codingQueued: result.summary.codingQueued,
+        codingRunsCompleted: result.summary.codingRunsCompleted,
+        failures: result.summary.failures
+      });
       await sleep(config.pollIntervalSeconds * 1000);
     }
   }
 
   throw new Error(`Unknown command: ${command}`);
-}
-
-function loadConfigDefaultsWorktreesRoot() {
-  const cwd = process.cwd();
-  return path.resolve(process.env.GLIDE_WORKTREES_ROOT ?? `${cwd}/.glide/worktrees`);
 }
 
 run().catch((error) => {

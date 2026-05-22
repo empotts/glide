@@ -50,6 +50,11 @@ async function listDirectories(root: string, maxDepth: number, acc: string[] = [
   return acc;
 }
 
+function isPathInside(childPath: string, parentPath: string) {
+  const relative = path.relative(parentPath, childPath);
+  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
 export class GitClient implements GitPort {
   constructor(private readonly worktreesRoot: string) {}
 
@@ -107,6 +112,38 @@ export class GitClient implements GitPort {
     const targetPath = path.join(baseDirectory, repo.repo);
     await runCommand("gh", ["repo", "clone", repoKey(repo.owner, repo.repo), targetPath]);
     return targetPath;
+  }
+
+  async cleanupManagedWorktrees(repoPath: string, managedWorktreesRoot: string): Promise<string[]> {
+    const { stdout } = await runCommand("git", ["-C", repoPath, "worktree", "list", "--porcelain"]);
+    const managedRoot = path.resolve(managedWorktreesRoot);
+    const repoRoot = path.resolve(repoPath);
+    const removed: string[] = [];
+
+    for (const block of stdout.split("\n\n")) {
+      const worktreeLine = block
+        .split("\n")
+        .map((line) => line.trim())
+        .find((line) => line.startsWith("worktree "));
+
+      if (!worktreeLine) {
+        continue;
+      }
+
+      const worktreePath = path.resolve(worktreeLine.slice("worktree ".length).trim());
+      if (worktreePath === repoRoot || !isPathInside(worktreePath, managedRoot)) {
+        continue;
+      }
+
+      await runCommand("git", ["-C", repoPath, "worktree", "remove", "--force", worktreePath]);
+      removed.push(worktreePath);
+    }
+
+    if (removed.length) {
+      await runCommand("git", ["-C", repoPath, "worktree", "prune"]);
+    }
+
+    return removed;
   }
 
   async prepareWorktree(project: RepoMapping, issue: IssueRef): Promise<WorktreeInfo> {

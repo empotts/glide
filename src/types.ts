@@ -29,14 +29,56 @@ export interface GlideFileConfig {
   projectNumber: number;
   repos: RepoMapping[];
   allowedUsers?: string[];
+  runtime?: {
+    workflowPath?: string;
+    pollIntervalSeconds?: number;
+    statePath?: string;
+    reposRoot?: string;
+    worktreesRoot?: string;
+    maxConcurrency?: number;
+    retryBaseDelaySeconds?: number;
+    retryMaxDelaySeconds?: number;
+    retryMaxAttempts?: number;
+    statusPolicy?: Partial<GlideStatusPolicy>;
+    commandPolicy?: Partial<GlideCommandPolicy>;
+    codexModel?: string;
+    codexProfile?: string;
+    codexReasoningEffort?: string;
+    codexSearch?: boolean;
+  };
+}
+
+export interface GlideStatusPolicy {
+  ready: string;
+  inProgress: string;
+  inReview: string;
+  done: string;
+  blocked: string;
+}
+
+export interface GlideCommandPolicy {
+  close: string;
+  revise: string;
+  pause: string;
+  resume: string;
+  retry: string;
 }
 
 export interface GlideConfig {
   configPath: string;
+  workflowPath: string;
   project: WatchedProjectConfig;
   pollIntervalSeconds: number;
+  maxConcurrency: number;
   statePath: string;
+  reposRoot: string;
   worktreesRoot: string;
+  retryBaseDelaySeconds: number;
+  retryMaxDelaySeconds: number;
+  retryMaxAttempts: number;
+  workflowPromptTemplate?: string;
+  statusPolicy: GlideStatusPolicy;
+  commandPolicy: GlideCommandPolicy;
   allowedUsers: string[];
   codexModel?: string;
   codexProfile?: string;
@@ -54,12 +96,25 @@ export interface IssueRef {
   author?: string;
 }
 
+export interface NormalizedIssue {
+  id: string;
+  identifier: string;
+  title: string;
+  description: string | null;
+  priority: number | null;
+  state: string;
+  branch_name: string | null;
+  url: string | null;
+  labels: string[];
+}
+
 export interface ProjectItemSnapshot {
   projectItemId: string;
   projectId: string;
   statusFieldId: string;
   statusOptionIds: Record<string, string>;
   status: string;
+  normalizedIssue?: NormalizedIssue | null;
   issue: IssueRef | null;
 }
 
@@ -104,6 +159,7 @@ export interface WorktreeInfo {
 export interface RunRecord {
   issueKey: string;
   issue: IssueRef;
+  normalizedIssue: NormalizedIssue;
   projectItemId: string;
   projectId: string;
   statusFieldId: string;
@@ -121,7 +177,17 @@ export interface RunRecord {
   lastProcessedPrCommentId: number;
   lastProcessedReviewCommentId: number;
   failureStage?: "planning" | "coding";
+  retryAttempt?: number;
+  retryDueAt?: string;
+  stopRequested?: boolean;
+  stopReason?: string;
   updatedAt: string;
+}
+
+export interface RetryEntry {
+  issueKey: string;
+  dueAt: string;
+  attempt: number;
 }
 
 export interface ProjectItemMemory {
@@ -136,7 +202,8 @@ export interface RuntimeState {
   projectItems: Record<string, ProjectItemMemory>;
   runs: Record<string, RunRecord>;
   pendingCodingQueue: string[];
-  activeCodingIssueKey?: string;
+  activeCodingIssueKeys?: string[];
+  retryQueue?: RetryEntry[];
 }
 
 export interface DoctorCheck {
@@ -151,6 +218,28 @@ export interface SyncSummary {
   codingQueued: number;
   codingRunsCompleted: number;
   failures: string[];
+}
+
+export interface OrchestratorEvent {
+  event: string;
+  issueKey?: string;
+  phase?: RunPhase;
+  message: string;
+  [key: string]: unknown;
+}
+
+export type OrchestratorEventSink = (event: OrchestratorEvent) => void;
+
+export interface RunnerEvent {
+  type: "start" | "stdout" | "complete" | "cancelled" | "error";
+  sessionId: string;
+  message?: string;
+  output?: string;
+}
+
+export interface RunnerOptions {
+  signal?: AbortSignal;
+  onEvent?: (event: RunnerEvent) => void;
 }
 
 export interface GitHubPort {
@@ -175,8 +264,14 @@ export interface GitHubPort {
 
 export interface CodexPort {
   doctor(): Promise<DoctorCheck[]>;
-  generatePlan(issue: IssueRef, repoPath: string): Promise<string>;
-  implement(issue: IssueRef, repoPath: string, planBody: string, feedback?: string[]): Promise<string>;
+  generatePlan(issue: NormalizedIssue, repoPath: string, options?: RunnerOptions): Promise<string>;
+  implement(
+    issue: NormalizedIssue,
+    repoPath: string,
+    planBody: string,
+    feedback?: string[],
+    options?: RunnerOptions
+  ): Promise<string>;
 }
 
 export interface GitPort {
@@ -184,6 +279,7 @@ export interface GitPort {
   matchesRepoCheckout(repoPath: string, repo: RepoTarget): Promise<boolean>;
   findRepoCandidates(baseDirectory: string, repo: RepoTarget): Promise<string[]>;
   cloneRepo(baseDirectory: string, repo: RepoTarget): Promise<string>;
+  cleanupManagedWorktrees(repoPath: string, managedWorktreesRoot: string): Promise<string[]>;
   prepareWorktree(repo: RepoMapping, issue: IssueRef): Promise<WorktreeInfo>;
   commitAndPush(repo: RepoMapping, issue: IssueRef, worktree: WorktreeInfo): Promise<boolean>;
 }

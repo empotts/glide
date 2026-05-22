@@ -1,8 +1,16 @@
+import fs from "node:fs";
 import path from "node:path";
 import { stdin as input, stdout as output } from "node:process";
 import { createInterface } from "node:readline/promises";
 
-import { getConfigPath, parseProjectConfigFromEnv, readConfigFile, writeConfigFile } from "./config.js";
+import {
+  getConfigPath,
+  getReposRoot,
+  getWorktreesRoot,
+  parseProjectConfigFromEnv,
+  readConfigFile,
+  writeConfigFile
+} from "./config.js";
 import type {
   DoctorCheck,
   GitHubPort,
@@ -123,68 +131,13 @@ function parseAllowedUsers(rawValue: string, defaultOwner: string) {
   return users.length ? users : [defaultOwner];
 }
 
-function defaultBaseDirectory(existingConfig: GlideFileConfig | undefined, cwd = process.cwd()) {
-  const existingPath = existingConfig?.repos[0]?.localPath;
-  return existingPath ? path.dirname(existingPath) : path.resolve(cwd, "..");
+function automationRepoPath(reposRoot: string, repo: RepoTarget) {
+  return path.join(reposRoot, repo.owner, repo.repo);
 }
 
-async function selectRepoPath(
-  prompter: SetupPrompter,
-  git: GitPort,
-  baseDirectory: string,
-  repo: RepoTarget,
-  existingPath?: string
-) {
-  const discovered = await git.findRepoCandidates(baseDirectory, repo);
-  const candidates = Array.from(new Set([existingPath, ...discovered].filter(Boolean) as string[]));
-
-  if (candidates.length === 1) {
-    prompter.log(`OK  Repo mapping ${repoKey(repo.owner, repo.repo)}: ${candidates[0]}`);
-    return candidates[0];
-  }
-
-  if (candidates.length > 1) {
-    const choice = await prompter.choose(`Multiple local checkouts found for ${repoKey(repo.owner, repo.repo)}.`, [
-      ...candidates,
-      "Skip this repo"
-    ]);
-
-    if (choice < candidates.length) {
-      prompter.log(`OK  Repo mapping ${repoKey(repo.owner, repo.repo)}: ${candidates[choice]}`);
-      return candidates[choice];
-    }
-
-    return undefined;
-  }
-
-  const cloneTarget = path.join(baseDirectory, repo.repo);
-  const shouldClone = await prompter.confirm(
-    `No local checkout found for ${repoKey(repo.owner, repo.repo)}. Clone it to ${cloneTarget}?`,
-    true
-  );
-
-  if (shouldClone) {
-    const clonedPath = await git.cloneRepo(baseDirectory, repo);
-    prompter.log(`OK  Cloned ${repoKey(repo.owner, repo.repo)} to ${clonedPath}`);
-    return clonedPath;
-  }
-
-  const manualPath = (await prompter.ask(
-    `Enter an existing local path for ${repoKey(repo.owner, repo.repo)} or leave blank to skip`
-  )).trim();
-
-  if (!manualPath) {
-    return undefined;
-  }
-
-  const resolvedPath = path.resolve(manualPath);
-  if (await git.matchesRepoCheckout(resolvedPath, repo)) {
-    prompter.log(`OK  Repo mapping ${repoKey(repo.owner, repo.repo)}: ${resolvedPath}`);
-    return resolvedPath;
-  }
-
-  prompter.log(`FAIL  ${resolvedPath} is not a checkout of ${repoKey(repo.owner, repo.repo)}.`);
-  return undefined;
+function isPathInside(childPath: string, parentPath: string) {
+  const relative = path.relative(parentPath, childPath);
+  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 }
 
 export class SetupWizard {
@@ -199,6 +152,8 @@ export class SetupWizard {
   async run(): Promise<SetupResult> {
     const lines: string[] = [];
     const configPath = getConfigPath(this.env, this.cwd);
+    const reposRoot = getReposRoot(this.env, this.cwd);
+    const worktreesRoot = getWorktreesRoot(this.env, this.cwd);
     const existingConfig = readConfigFile(configPath) ?? this.loadEnvDefaults();
 
     try {
@@ -244,26 +199,57 @@ export class SetupWizard {
       this.prompter.log("");
       this.prompter.log(`Project ${projectOwner}#${projectNumber} includes ${reposOnBoard.length} repo(s).`);
       this.prompter.log(`Repos on board: ${reposOnBoard.map((repo) => repoKey(repo.owner, repo.repo)).join(", ") || "(none)"}`);
-
-      const baseDirectory = path.resolve(
-        await this.prompter.ask("Base directory to scan or clone repos into", defaultBaseDirectory(existingConfig, this.cwd))
-      );
+      this.prompter.log(`Automation repos root: ${reposRoot}`);
+      this.prompter.log(`Automation worktrees root: ${worktreesRoot}`);
 
       const repoMappings: RepoMapping[] = [];
       for (const repo of reposOnBoard) {
         const existingPath = existingConfig?.repos.find(
           (candidate) => candidate.owner === repo.owner && candidate.repo === repo.repo
         )?.localPath;
-        const selectedPath = await selectRepoPath(this.prompter, this.git, baseDirectory, repo, existingPath);
 
-        if (selectedPath) {
+        const targetPath = path.resolve(automationRepoPath(reposRoot, repo));
+        const priorPath = existingPath ? path.resolve(existingPath) : undefined;
+
+        try {
+          if (await this.git.matchesRepoCheckout(targetPath, repo)) {
+            lines.push(`OK  Repo mapping ${repoKey(repo.owner, repo.repo)}: using ${targetPath}`);
+          } else if (fs.existsSync(targetPath)) {
+            throw new Error(`${targetPath} already exists but does not match ${repoKey(repo.owner, repo.repo)}.`);
+          } else {
+            const clonedPath = await this.git.cloneRepo(path.dirname(targetPath), repo);
+            lines.push(`OK  Cloned ${repoKey(repo.owner, repo.repo)} to ${clonedPath}`);
+          }
+
+          if (priorPath && priorPath !== targetPath && !isPathInside(priorPath, reposRoot)) {
+            lines.push(`INFO  Migrated ${repoKey(repo.owner, repo.repo)} from ${priorPath} to ${targetPath}`);
+            try {
+              const removedWorktrees = await this.git.cleanupManagedWorktrees(priorPath, worktreesRoot);
+              if (removedWorktrees.length) {
+                lines.push(
+                  `INFO  Removed old Glide worktrees for ${repoKey(repo.owner, repo.repo)}: ${removedWorktrees.join(", ")}`
+                );
+              }
+            } catch (error) {
+              lines.push(
+                `INFO  Could not clean old Glide worktrees for ${repoKey(repo.owner, repo.repo)}: ${
+                  error instanceof Error ? error.message : "unknown error"
+                }`
+              );
+            }
+          }
+
           repoMappings.push({
             owner: repo.owner,
             repo: repo.repo,
-            localPath: path.resolve(selectedPath)
+            localPath: targetPath
           });
-        } else {
-          lines.push(`FAIL  Repo mapping ${repoKey(repo.owner, repo.repo)}: no local checkout configured.`);
+        } catch (error) {
+          lines.push(
+            `FAIL  Repo mapping ${repoKey(repo.owner, repo.repo)}: ${
+              error instanceof Error ? error.message : "could not prepare isolated automation checkout."
+            }`
+          );
         }
       }
 
@@ -278,6 +264,34 @@ export class SetupWizard {
         projectOwner,
         projectNumber,
         repos: repoMappings,
+        runtime: {
+          workflowPath: path.join(this.cwd, "WORKFLOW.md"),
+          pollIntervalSeconds: 60,
+          statePath: path.join(this.cwd, ".glide", "runtime.json"),
+          reposRoot: path.join(this.cwd, ".glide", "repos"),
+          worktreesRoot: path.join(this.cwd, ".glide", "worktrees"),
+          maxConcurrency: 1,
+          retryBaseDelaySeconds: 30,
+          retryMaxDelaySeconds: 900,
+          retryMaxAttempts: 5,
+          codexModel: "gpt-5.3-codex",
+          codexReasoningEffort: "medium",
+          codexSearch: false,
+          statusPolicy: {
+            ready: "Ready",
+            inProgress: "In Progress",
+            inReview: "In Review",
+            done: "Done",
+            blocked: "Blocked"
+          },
+          commandPolicy: {
+            close: "/glide close",
+            revise: "/glide revise",
+            pause: "/glide pause",
+            resume: "/glide resume",
+            retry: "/glide retry"
+          }
+        },
         ...(allowedUsers.length === 1 && allowedUsers[0] === projectOwner ? {} : { allowedUsers })
       };
 

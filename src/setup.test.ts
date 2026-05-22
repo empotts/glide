@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { readConfigFile } from "./config.js";
+import { readConfigFile, writeConfigFile } from "./config.js";
 import { SetupWizard, type SetupPrompter } from "./setup.js";
 import type {
   DoctorCheck,
@@ -76,9 +76,9 @@ class FakeSetupGitHub implements GitHubPort {
 
 class FakeSetupGit implements GitPort {
   doctorChecks: DoctorCheck[] = [];
-  candidates = new Map<string, string[]>();
   matchingPaths = new Set<string>();
   cloned: string[] = [];
+  cleaned: Array<{ repoPath: string; managedWorktreesRoot: string }> = [];
 
   async doctor() {
     return this.doctorChecks;
@@ -88,8 +88,8 @@ class FakeSetupGit implements GitPort {
     return this.matchingPaths.has(path.resolve(repoPath));
   }
 
-  async findRepoCandidates(_baseDirectory: string, repo: RepoTarget) {
-    return this.candidates.get(`${repo.owner}/${repo.repo}`) ?? [];
+  async findRepoCandidates(_baseDirectory: string, _repo: RepoTarget) {
+    return [];
   }
 
   async cloneRepo(baseDirectory: string, repo: RepoTarget) {
@@ -97,6 +97,11 @@ class FakeSetupGit implements GitPort {
     this.cloned.push(clonedPath);
     this.matchingPaths.add(path.resolve(clonedPath));
     return clonedPath;
+  }
+
+  async cleanupManagedWorktrees(repoPath: string, managedWorktreesRoot: string) {
+    this.cleaned.push({ repoPath: path.resolve(repoPath), managedWorktreesRoot: path.resolve(managedWorktreesRoot) });
+    return [path.join(managedWorktreesRoot, "empotts-velorank", "2")];
   }
 
   async prepareWorktree(_repo: RepoMapping, _issue: IssueRef): Promise<WorktreeInfo> {
@@ -196,18 +201,17 @@ function makeSnapshot(): ProjectSnapshot {
   };
 }
 
-test("setup writes config for a shared project and can clone missing repos", async () => {
+test("setup writes config for isolated automation repos and can clone missing repos", async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "glide-setup-"));
-  const baseDir = path.join(tempDir, "repos");
-  const existingRepoPath = path.join(baseDir, "velorank");
+  const reposRoot = path.join(tempDir, ".glide", "repos");
+  const existingRepoPath = path.join(reposRoot, "empotts", "velorank");
   const git = new FakeSetupGit();
-  git.candidates.set("empotts/velorank", [existingRepoPath]);
   git.matchingPaths.add(path.resolve(existingRepoPath));
 
   const wizard = new SetupWizard(
     new FakeSetupGitHub(makeSnapshot()),
     git,
-    new FakePrompter(["empotts", "1", baseDir, "empotts"]),
+    new FakePrompter(["empotts", "1", "empotts"]),
     {},
     tempDir
   );
@@ -221,25 +225,38 @@ test("setup writes config for a shared project and can clone missing repos", asy
   assert.equal(config?.repos.length, 2);
   assert.equal(config?.repos[0]?.repo, "glide");
   assert.equal(config?.repos[1]?.repo, "velorank");
-  assert.deepEqual(git.cloned, [path.join(baseDir, "glide")]);
+  assert.deepEqual(git.cloned, [path.join(reposRoot, "empotts", "glide")]);
+  assert.equal(config?.repos[0]?.localPath, path.join(reposRoot, "empotts", "glide"));
+  assert.equal(config?.repos[1]?.localPath, path.join(reposRoot, "empotts", "velorank"));
 
   fs.rmSync(tempDir, { recursive: true, force: true });
 });
 
-test("setup reports skipped repos cleanly when local mapping is omitted", async () => {
+test("setup migrates existing manual repo paths into isolated automation clones", async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "glide-setup-"));
-  const baseDir = path.join(tempDir, "repos");
+  const configPath = path.join(tempDir, ".glide", "config.json");
+  const oldManualPath = path.join(tempDir, "manual", "velorank");
+  writeConfigFile(configPath, {
+    projectOwner: "empotts",
+    projectNumber: 1,
+    repos: [{ owner: "empotts", repo: "velorank", localPath: oldManualPath }]
+  });
+
   const git = new FakeSetupGit();
-  const prompter = new FakePrompter(["empotts", "1", baseDir, "", "empotts"], [false, false]);
+  const prompter = new FakePrompter(["empotts", "1", "empotts"]);
   const wizard = new SetupWizard(new FakeSetupGitHub(makeSnapshot()), git, prompter, {}, tempDir);
 
   const result = await wizard.run();
-  const config = readConfigFile(path.join(tempDir, ".glide", "config.json"));
+  const config = readConfigFile(configPath);
+  const reposRoot = path.join(tempDir, ".glide", "repos");
+  const worktreesRoot = path.join(tempDir, ".glide", "worktrees");
 
-  assert.equal(result.ok, false);
-  assert.ok(result.lines.some((line) => line.includes("Unmapped repos")));
+  assert.equal(result.ok, true);
   assert.ok(config);
-  assert.equal(config?.repos.length, 0);
+  assert.equal(config?.repos.length, 2);
+  assert.equal(config?.repos.find((repo) => repo.repo === "velorank")?.localPath, path.join(reposRoot, "empotts", "velorank"));
+  assert.deepEqual(git.cleaned, [{ repoPath: path.resolve(oldManualPath), managedWorktreesRoot: path.resolve(worktreesRoot) }]);
+  assert.ok(result.lines.some((line) => line.includes("Migrated empotts/velorank")));
 
   fs.rmSync(tempDir, { recursive: true, force: true });
 });
@@ -263,7 +280,6 @@ test("setup stops early when project scope is missing", async () => {
 
 test("setup succeeds when Blocked status is absent", async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "glide-setup-"));
-  const baseDir = path.join(tempDir, "repos");
   const snapshot = makeSnapshot();
   delete snapshot.statusOptionIds.Blocked;
   for (const item of snapshot.items) {
@@ -271,17 +287,15 @@ test("setup succeeds when Blocked status is absent", async () => {
   }
 
   const git = new FakeSetupGit();
-  const existingRepoPath = path.join(baseDir, "velorank");
-  const otherRepoPath = path.join(baseDir, "glide");
-  git.candidates.set("empotts/velorank", [existingRepoPath]);
-  git.candidates.set("empotts/glide", [otherRepoPath]);
+  const existingRepoPath = path.join(tempDir, ".glide", "repos", "empotts", "velorank");
+  const otherRepoPath = path.join(tempDir, ".glide", "repos", "empotts", "glide");
   git.matchingPaths.add(path.resolve(existingRepoPath));
   git.matchingPaths.add(path.resolve(otherRepoPath));
 
   const wizard = new SetupWizard(
     new FakeSetupGitHub(snapshot),
     git,
-    new FakePrompter(["empotts", "1", baseDir, "empotts"]),
+    new FakePrompter(["empotts", "1", "empotts"]),
     {},
     tempDir
   );

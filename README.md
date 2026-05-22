@@ -11,6 +11,8 @@ Glide is a local daemon that uses GitHub Projects, issues, and pull requests as 
 
 GitHub stays the source of truth. Glide stores only local runtime state and local repo mappings.
 
+Glide also reads `WORKFLOW.md` (YAML front matter + prompt body) for orchestration policy and runner prompt context.
+
 ## Where to leave feedback
 
 Use the GitHub issue for planning feedback:
@@ -28,13 +30,13 @@ Use the open PR for implementation feedback:
 
 ## Why local repo paths still matter
 
-Glide needs a local checkout for each target repo because:
+Glide still needs a local checkout for each target repo because:
 
 - `codex` runs inside the repo locally.
 - git worktrees are created locally.
 - commits and pushes happen from the local checkout.
 
-The new setup wizard helps discover or clone those repos so you do not have to hand-write every path.
+The difference now is that Glide manages those automation checkouts itself under `.glide/repos`, so your normal day-to-day clones stay independent.
 
 ## Prerequisites
 
@@ -69,9 +71,9 @@ The wizard will:
 - verify `gh` auth and project scope
 - ask for the watched project owner and project number
 - inspect the board and list repos currently on it
-- ask for a base directory to scan for local repos
-- auto-detect matching local checkouts when possible
-- optionally clone missing repos with `gh repo clone`
+- create or reuse isolated automation clones under `.glide/repos/<owner>/<repo>`
+- rewrite existing repo mappings to those managed clones
+- remove old Glide-managed worktrees from previously shared manual clones when they live under `.glide/worktrees`
 - write [`.glide/config.json`](/Users/ethanpotts/Documents/GitHub/glide/.glide/config.json)
 
 3. Review the generated config file if you want to confirm the repo mappings.
@@ -108,41 +110,129 @@ Example:
     {
       "owner": "empotts",
       "repo": "velorank",
-      "localPath": "/Users/ethanpotts/Documents/GitHub/velorank"
+      "localPath": "/Users/ethanpotts/Documents/GitHub/glide/.glide/repos/empotts/velorank"
     },
     {
       "owner": "empotts",
       "repo": "glide",
-      "localPath": "/Users/ethanpotts/Documents/GitHub/glide"
+      "localPath": "/Users/ethanpotts/Documents/GitHub/glide/.glide/repos/empotts/glide"
     }
   ],
-  "allowedUsers": ["empotts"]
+  "allowedUsers": ["empotts"],
+  "runtime": {
+    "workflowPath": "/Users/ethanpotts/Documents/GitHub/glide/WORKFLOW.md",
+    "pollIntervalSeconds": 60,
+    "statePath": "/Users/ethanpotts/Documents/GitHub/glide/.glide/runtime.json",
+    "reposRoot": "/Users/ethanpotts/Documents/GitHub/glide/.glide/repos",
+    "worktreesRoot": "/Users/ethanpotts/Documents/GitHub/glide/.glide/worktrees",
+    "maxConcurrency": 1,
+    "retryBaseDelaySeconds": 30,
+    "retryMaxDelaySeconds": 900,
+    "retryMaxAttempts": 5,
+    "codexModel": "gpt-5.3-codex",
+    "codexReasoningEffort": "medium",
+    "codexSearch": false,
+    "statusPolicy": {
+      "ready": "Ready",
+      "inProgress": "In Progress",
+      "inReview": "In Review",
+      "done": "Done",
+      "blocked": "Blocked"
+    },
+    "commandPolicy": {
+      "close": "/glide close",
+      "revise": "/glide revise",
+      "pause": "/glide pause",
+      "resume": "/glide resume",
+      "retry": "/glide retry"
+    }
+  }
 }
 ```
 
 The file stores:
 
 - the single watched project
-- explicit repo-to-local-path mappings
+- explicit repo-to-automation-checkout mappings
 - optional allowed GitHub usernames
+- runtime defaults (polling, retries, status/command policy, model/profile, local paths)
+
+By default, Glide keeps:
+
+- automation repo parents in `.glide/repos`
+- issue worktrees in `.glide/worktrees`
+
+Those isolated automation clones still push branches and PR updates to the original GitHub repo. Your manual local clones are not part of Glide's worktree graph, so you can check out the same `codex/*` branches locally when you want to test or make follow-up commits yourself.
+
+## WORKFLOW.md
+
+Use `WORKFLOW.md` for orchestration + prompt policy.
+
+Example:
+
+```md
+---
+orchestrator.poll_interval_seconds: 60
+orchestrator.max_concurrency: 2
+orchestrator.retry_base_delay_seconds: 30
+orchestrator.retry_max_delay_seconds: 900
+orchestrator.retry_max_attempts: 5
+policy.status.ready: Ready
+policy.status.in_progress: In Progress
+policy.status.in_review: In Review
+policy.status.done: Done
+policy.status.blocked: Blocked
+policy.command.close: /glide close
+policy.command.revise: /glide revise
+policy.command.pause: /glide pause
+policy.command.resume: /glide resume
+policy.command.retry: /glide retry
+---
+You are the implementation runner.
+Mode: {{mode}}
+Issue: {{issue.identifier}}
+Title: {{issue.title}}
+URL: {{issue.url}}
+Body:
+{{issue.body}}
+Plan:
+{{plan}}
+Feedback:
+{{feedback}}
+```
 
 ## Environment overrides
 
-Environment variables are now runtime overrides, not the primary setup path.
+Environment variables are optional runtime overrides. Prefer keeping stable defaults in `.glide/config.json`.
 
 Supported overrides:
 
 - `GLIDE_CONFIG_PATH`
 - `GLIDE_POLL_INTERVAL_SECONDS`
 - `GLIDE_STATE_PATH`
+- `GLIDE_REPOS_ROOT`
 - `GLIDE_WORKTREES_ROOT`
 - `GLIDE_ALLOWED_USERS`
+- `GLIDE_MAX_CONCURRENCY`
+- `GLIDE_RETRY_BASE_DELAY_SECONDS`
+- `GLIDE_RETRY_MAX_DELAY_SECONDS`
+- `GLIDE_RETRY_MAX_ATTEMPTS`
+- `GLIDE_STATUS_READY`
+- `GLIDE_STATUS_IN_PROGRESS`
+- `GLIDE_STATUS_IN_REVIEW`
+- `GLIDE_STATUS_DONE`
+- `GLIDE_STATUS_BLOCKED`
+- `GLIDE_COMMAND_CLOSE`
+- `GLIDE_COMMAND_REVISE`
+- `GLIDE_COMMAND_PAUSE`
+- `GLIDE_COMMAND_RESUME`
+- `GLIDE_COMMAND_RETRY`
 - `GLIDE_CODEX_MODEL`
 - `GLIDE_CODEX_PROFILE`
 - `GLIDE_CODEX_REASONING_EFFORT`
 - `GLIDE_CODEX_SEARCH=1`
 
-Glide defaults to `gpt-5.3-codex` with `medium` reasoning effort unless you override it.
+Glide defaults to `gpt-5.3-codex` with `medium` reasoning effort unless overridden by config or env.
 
 Legacy fallback is still supported if no config file exists:
 
@@ -219,8 +309,8 @@ Run the wizard again to rewrite config:
 pnpm run setup
 ```
 
-If Glide skips work for a repo, it usually means that repo is on the board but missing from the generated config file or points at the wrong local checkout.
+If Glide skips work for a repo, it usually means that repo is on the board but missing from the generated config file or points at the wrong automation checkout under `.glide/repos`.
 
 If Glide behaves oddly after a workflow change, deleting [`.glide/runtime.json`](/Users/ethanpotts/Documents/GitHub/glide/.glide/runtime.json) is a safe local reset.
 
-Dirty target repos are okay because Glide works in per-issue worktrees, but each configured `localPath` still needs to be a valid checkout of the matching GitHub repo.
+Dirty manual repos are okay because Glide works in isolated automation clones plus per-issue worktrees. Each configured `localPath` should point to a valid Glide-managed checkout of the matching GitHub repo.

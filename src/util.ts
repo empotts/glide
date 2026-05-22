@@ -6,7 +6,7 @@ const execFileAsync = promisify(execFile);
 export async function runCommand(
   command: string,
   args: string[],
-  options: { cwd?: string; env?: NodeJS.ProcessEnv } = {}
+  options: { cwd?: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal } = {}
 ) {
   return execFileAsync(command, args, {
     cwd: options.cwd,
@@ -15,6 +15,7 @@ export async function runCommand(
       ...options.env,
       NO_COLOR: "1"
     },
+    signal: options.signal,
     maxBuffer: 20 * 1024 * 1024
   });
 }
@@ -52,21 +53,29 @@ export function slugify(value: string) {
     .slice(0, 36);
 }
 
-export function parseCommand(body: string) {
+export interface CommandPolicy {
+  close: string;
+  revise: string;
+  pause: string;
+  resume: string;
+  retry: string;
+}
+
+export function parseCommand(body: string, policy: CommandPolicy) {
   const lines = body
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean);
 
   for (const line of lines) {
-    if (line === "/glide close") return { name: "close" as const };
-    if (line === "/glide pause") return { name: "pause" as const };
-    if (line === "/glide resume") return { name: "resume" as const };
-    if (line === "/glide retry") return { name: "retry" as const };
-    if (line.startsWith("/glide revise ")) {
+    if (line === policy.close) return { name: "close" as const };
+    if (line === policy.pause) return { name: "pause" as const };
+    if (line === policy.resume) return { name: "resume" as const };
+    if (line === policy.retry) return { name: "retry" as const };
+    if (line.startsWith(`${policy.revise} `)) {
       return {
         name: "revise" as const,
-        argument: line.slice("/glide revise ".length).trim()
+        argument: line.slice(`${policy.revise} `.length).trim()
       };
     }
   }

@@ -10,6 +10,7 @@ import type {
   GlideConfig,
   IssueComment,
   IssueRef,
+  NormalizedIssue,
   ProjectSnapshot,
   PullRequestRef,
   ReviewComment,
@@ -35,6 +36,31 @@ const issueBar: IssueRef = {
   url: "https://github.com/empotts/bar/issues/24"
 };
 
+function normalizedIssue(issue: IssueRef, status: string): NormalizedIssue {
+  return {
+    id: `${issue.owner}/${issue.repo}#${issue.number}`,
+    identifier: `${issue.owner}/${issue.repo}#${issue.number}`,
+    title: issue.title,
+    description: issue.body,
+    priority: null,
+    state: status,
+    branch_name: null,
+    url: issue.url,
+    labels: []
+  };
+}
+
+function normalizeSnapshot(snapshot: ProjectSnapshot): ProjectSnapshot {
+  return {
+    ...snapshot,
+    items: snapshot.items.map((item) =>
+      item.issue
+        ? { ...item, normalizedIssue: item.normalizedIssue ?? normalizedIssue(item.issue, item.status) }
+        : { ...item, normalizedIssue: null }
+    )
+  };
+}
+
 class FakeGitHub implements GitHubPort {
   snapshot: ProjectSnapshot;
   doctorChecks: DoctorCheck[] = [];
@@ -49,7 +75,7 @@ class FakeGitHub implements GitHubPort {
   movedStatuses: string[] = [];
 
   constructor(snapshot?: ProjectSnapshot) {
-    this.snapshot = snapshot ?? {
+    this.snapshot = normalizeSnapshot(snapshot ?? {
       projectId: "project-1",
       projectOwner: "empotts",
       projectNumber: 3,
@@ -79,7 +105,7 @@ class FakeGitHub implements GitHubPort {
           issue: issueFoo
         }
       ]
-    };
+    });
   }
 
   async doctor(): Promise<DoctorCheck[]> {
@@ -135,6 +161,8 @@ class FakeGitHub implements GitHubPort {
 }
 
 class FakeCodex implements CodexPort {
+  implementCount = 0;
+  failImplement = false;
   async doctor(): Promise<DoctorCheck[]> {
     return [];
   }
@@ -142,6 +170,10 @@ class FakeCodex implements CodexPort {
     return "## Summary\nPlan\n\n## Implementation Steps\n- step";
   }
   async implement(): Promise<string> {
+    this.implementCount += 1;
+    if (this.failImplement) {
+      throw new Error("synthetic codex failure");
+    }
     return "## Summary\nImplemented\n\n## Checks\n- test";
   }
 }
@@ -160,6 +192,9 @@ class FakeGit implements GitPort {
   async cloneRepo(_baseDirectory: string, repo: { repo: string }): Promise<string> {
     return `/tmp/${repo.repo}`;
   }
+  async cleanupManagedWorktrees(): Promise<string[]> {
+    return [];
+  }
   async prepareWorktree(_repo: any, issue: IssueRef): Promise<WorktreeInfo> {
     return {
       branchName: `codex/${issue.number}-work`,
@@ -175,6 +210,7 @@ class FakeGit implements GitPort {
 function makeConfig(): GlideConfig {
   return {
     configPath: "/tmp/.glide/config.json",
+    workflowPath: "/tmp/WORKFLOW.md",
     project: {
       projectOwner: "empotts",
       projectNumber: 3,
@@ -184,8 +220,27 @@ function makeConfig(): GlideConfig {
       ]
     },
     pollIntervalSeconds: 60,
+    maxConcurrency: 1,
     statePath: "/tmp/glide.json",
+    reposRoot: "/tmp/repos",
     worktreesRoot: "/tmp/worktrees",
+    retryBaseDelaySeconds: 30,
+    retryMaxDelaySeconds: 900,
+    retryMaxAttempts: 5,
+    statusPolicy: {
+      ready: "Ready",
+      inProgress: "In Progress",
+      inReview: "In Review",
+      done: "Done",
+      blocked: "Blocked"
+    },
+    commandPolicy: {
+      close: "/glide close",
+      revise: "/glide revise",
+      pause: "/glide pause",
+      resume: "/glide resume",
+      retry: "/glide retry"
+    },
     allowedUsers: ["empotts"],
     codexModel: "gpt-5.3-codex",
     codexReasoningEffort: "medium",
@@ -195,6 +250,55 @@ function makeConfig(): GlideConfig {
 
 function emptyState(): RuntimeState {
   return { version: 1, projectItems: {}, runs: {}, pendingCodingQueue: [] };
+}
+
+function inProgressSnapshotWithTwoIssues(): ProjectSnapshot {
+  return {
+    projectId: "project-1",
+    projectOwner: "empotts",
+    projectNumber: 3,
+    statusFieldId: "status-field",
+    statusOptionIds: {
+      Todo: "a",
+      Ready: "ready",
+      "In Progress": "b",
+      "In Review": "c",
+      Blocked: "d",
+      Done: "e"
+    },
+    items: [
+      {
+        projectItemId: "item-1",
+        projectId: "project-1",
+        statusFieldId: "status-field",
+        statusOptionIds: {
+          Todo: "a",
+          Ready: "ready",
+          "In Progress": "b",
+          "In Review": "c",
+          Blocked: "d",
+          Done: "e"
+        },
+        status: "In Progress",
+        issue: issueFoo
+      },
+      {
+        projectItemId: "item-2",
+        projectId: "project-1",
+        statusFieldId: "status-field",
+        statusOptionIds: {
+          Todo: "a",
+          Ready: "ready",
+          "In Progress": "b",
+          "In Review": "c",
+          Blocked: "d",
+          Done: "e"
+        },
+        status: "In Progress",
+        issue: issueBar
+      }
+    ]
+  };
 }
 
 test("sync detects Ready and posts one plan for a mapped repo", async () => {
@@ -207,6 +311,7 @@ test("sync detects Ready and posts one plan for a mapped repo", async () => {
   assert.equal(Object.keys(result.state.runs).length, 1);
   assert.equal(result.state.runs["empotts/foo#12"].phase, "planned");
   assert.equal(result.state.runs["empotts/foo#12"].planCommentId, 1);
+  assert.equal(result.state.runs["empotts/foo#12"].normalizedIssue?.identifier, "empotts/foo#12");
   assert.equal(github.issuePosts.length, 1);
 });
 
@@ -527,4 +632,195 @@ test("setup reports missing project scope and invalid local repo path", async ()
   assert.equal(result.ok, false);
   assert.ok(result.lines.some((line) => line.includes("Missing project scope")));
   assert.ok(result.lines.some((line) => line.includes("Not a valid git checkout")));
+});
+
+test("maxConcurrency allows coding multiple queued runs in one sync", async () => {
+  const github = new FakeGitHub(inProgressSnapshotWithTwoIssues());
+  const codex = new FakeCodex();
+  const config = { ...makeConfig(), maxConcurrency: 2 };
+  const engine = new GlideEngine(config, github, codex, new FakeGit());
+
+  const result = await engine.syncOnce(emptyState());
+
+  assert.equal(result.summary.runsCreated, 2);
+  assert.equal(result.summary.codingRunsCompleted, 2);
+  assert.equal(codex.implementCount, 2);
+  assert.equal(result.state.pendingCodingQueue.length, 0);
+  assert.equal(result.state.activeCodingIssueKeys?.length ?? 0, 0);
+});
+
+test("failed coding schedules retry and a later sync activates it", async () => {
+  const github = new FakeGitHub();
+  const codex = new FakeCodex();
+  codex.failImplement = true;
+  const config = { ...makeConfig(), retryBaseDelaySeconds: 1, retryMaxDelaySeconds: 2 };
+  const engine = new GlideEngine(config, github, codex, new FakeGit());
+
+  const planned = await engine.syncOnce(emptyState());
+  github.snapshot.items[0].status = "In Progress";
+  const failed = await engine.syncOnce(planned.state);
+  const run = failed.state.runs["empotts/foo#12"];
+
+  assert.equal(run.phase, "failed");
+  assert.equal(run.retryAttempt, 1);
+  assert.ok(run.retryDueAt);
+  assert.equal((failed.state.retryQueue ?? []).length, 1);
+
+  codex.failImplement = false;
+  if (failed.state.retryQueue?.[0]) {
+    failed.state.retryQueue[0].dueAt = "2000-01-01T00:00:00.000Z";
+  }
+  const retried = await engine.syncOnce(failed.state);
+
+  assert.equal(retried.summary.codingRunsCompleted, 1);
+  assert.equal(retried.state.runs["empotts/foo#12"].phase, "review_ready");
+  assert.equal((retried.state.retryQueue ?? []).length, 0);
+});
+
+test("retry exhaustion stops scheduling after max attempts", async () => {
+  const github = new FakeGitHub();
+  const codex = new FakeCodex();
+  codex.failImplement = true;
+  const config = { ...makeConfig(), retryBaseDelaySeconds: 1, retryMaxDelaySeconds: 2, retryMaxAttempts: 1 };
+  const engine = new GlideEngine(config, github, codex, new FakeGit());
+
+  const planned = await engine.syncOnce(emptyState());
+  github.snapshot.items[0].status = "In Progress";
+  const firstFailure = await engine.syncOnce(planned.state);
+  assert.equal((firstFailure.state.retryQueue ?? []).length, 1);
+  assert.equal(firstFailure.state.runs["empotts/foo#12"].retryAttempt, 1);
+
+  if (firstFailure.state.retryQueue?.[0]) {
+    firstFailure.state.retryQueue[0].dueAt = "2000-01-01T00:00:00.000Z";
+  }
+  const secondFailure = await engine.syncOnce(firstFailure.state);
+  assert.equal(secondFailure.state.runs["empotts/foo#12"].phase, "failed");
+  assert.equal(secondFailure.state.runs["empotts/foo#12"].retryAttempt, 2);
+  assert.equal(secondFailure.state.runs["empotts/foo#12"].retryDueAt, undefined);
+  assert.equal((secondFailure.state.retryQueue ?? []).length, 0);
+});
+
+test("workflow-driven status policy controls planning and terminal reconciliation", async () => {
+  const github = new FakeGitHub({
+    projectId: "project-1",
+    projectOwner: "empotts",
+    projectNumber: 3,
+    statusFieldId: "status-field",
+    statusOptionIds: {
+      Backlog: "a",
+      "Ready For Work": "ready",
+      Working: "b",
+      QA: "c",
+      Closed: "d",
+      "On Hold": "e"
+    },
+    items: [
+      {
+        projectItemId: "item-1",
+        projectId: "project-1",
+        statusFieldId: "status-field",
+        statusOptionIds: {
+          Backlog: "a",
+          "Ready For Work": "ready",
+          Working: "b",
+          QA: "c",
+          Closed: "d",
+          "On Hold": "e"
+        },
+        status: "Ready For Work",
+        issue: issueFoo
+      }
+    ]
+  });
+  const config = {
+    ...makeConfig(),
+    statusPolicy: {
+      ready: "Ready For Work",
+      inProgress: "Working",
+      inReview: "QA",
+      done: "Closed",
+      blocked: "On Hold"
+    }
+  };
+  const engine = new GlideEngine(config, github, new FakeCodex(), new FakeGit());
+
+  const planned = await engine.syncOnce(emptyState());
+  assert.equal(planned.summary.runsCreated, 1);
+  assert.equal(planned.state.runs["empotts/foo#12"].phase, "planned");
+
+  github.snapshot.items[0].status = "Working";
+  const coded = await engine.syncOnce(planned.state);
+  assert.equal(coded.summary.codingRunsCompleted, 1);
+  assert.equal(coded.state.runs["empotts/foo#12"].phase, "review_ready");
+
+  github.snapshot.items[0].status = "Closed";
+  const reconciled = await engine.syncOnce(coded.state);
+  assert.equal(reconciled.state.runs["empotts/foo#12"].phase, "idle");
+});
+
+test("workflow-driven command policy parses custom revise command", async () => {
+  const github = new FakeGitHub();
+  const config = {
+    ...makeConfig(),
+    commandPolicy: {
+      close: "/sym close",
+      revise: "/sym revise",
+      pause: "/sym pause",
+      resume: "/sym resume",
+      retry: "/sym retry"
+    }
+  };
+  const engine = new GlideEngine(config, github, new FakeCodex(), new FakeGit());
+
+  const initial = await engine.syncOnce(emptyState());
+  github.issueComments["empotts/foo#12"] = [
+    {
+      id: 31,
+      author: "empotts",
+      body: "/sym revise focus on API compatibility",
+      createdAt: "2026-03-28T12:10:00.000Z"
+    }
+  ];
+
+  const revised = await engine.syncOnce(initial.state);
+
+  assert.equal(revised.state.runs["empotts/foo#12"].phase, "planned");
+  assert.equal(github.issueUpdates.length, 1);
+});
+
+test("ineligible queued run is skipped and marked stopRequested", async () => {
+  const github = new FakeGitHub();
+  const engine = new GlideEngine(makeConfig(), github, new FakeCodex(), new FakeGit());
+
+  const planned = await engine.syncOnce(emptyState());
+  planned.state.pendingCodingQueue.push("empotts/foo#12");
+  github.snapshot.items[0].status = "Done";
+
+  const result = await engine.syncOnce(planned.state);
+  const run = result.state.runs["empotts/foo#12"];
+
+  assert.equal(run.phase, "idle");
+  assert.equal(run.stopRequested, true);
+  assert.match(run.stopReason ?? "", /terminal status|ineligible/i);
+  assert.equal(result.summary.codingRunsCompleted, 0);
+});
+
+test("stopRequested active run exits without retry scheduling", async () => {
+  const github = new FakeGitHub();
+  const codex = new FakeCodex();
+  const engine = new GlideEngine(makeConfig(), github, codex, new FakeGit());
+
+  const planned = await engine.syncOnce(emptyState());
+  const run = planned.state.runs["empotts/foo#12"];
+  run.stopRequested = true;
+  run.stopReason = "manual stop for test";
+  planned.state.pendingCodingQueue.push("empotts/foo#12");
+
+  const result = await engine.syncOnce(planned.state);
+  const updated = result.state.runs["empotts/foo#12"];
+
+  assert.equal(codex.implementCount, 0);
+  assert.equal(updated.phase, "idle");
+  assert.equal(updated.retryDueAt, undefined);
+  assert.equal((result.state.retryQueue ?? []).length, 0);
 });

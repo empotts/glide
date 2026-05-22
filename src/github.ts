@@ -34,6 +34,7 @@ type GraphQlProjectResponse = {
               title?: string;
               body?: string;
               url?: string;
+              labels?: { nodes?: Array<{ name?: string }> };
               author?: { login?: string };
               repository?: { name?: string; owner?: { login?: string } };
             };
@@ -69,6 +70,40 @@ function normalizeStatusOptionIds(fields: ProjectFieldNode[]) {
   return {
     statusFieldId: statusField.id,
     statusOptionIds: optionIds
+  };
+}
+
+function parsePriorityValue(value: string | undefined): number | null {
+  if (!value) return null;
+  const normalized = value.trim().toLowerCase();
+  if (!normalized) return null;
+  if (normalized.includes("p0")) return 0;
+  if (normalized.includes("p1")) return 1;
+  if (normalized.includes("p2")) return 2;
+  if (normalized.includes("p3")) return 3;
+  if (normalized.includes("critical")) return 0;
+  if (normalized.includes("high")) return 1;
+  if (normalized.includes("medium")) return 2;
+  if (normalized.includes("low")) return 3;
+  return null;
+}
+
+function projectPriority(fieldValues: Array<{ name?: string; field?: { name?: string } }>): number | null {
+  const priorityNode = fieldValues.find((value) => (value.field?.name ?? "").trim().toLowerCase() === "priority");
+  return parsePriorityValue(priorityNode?.name);
+}
+
+function toNormalizedIssue(issue: IssueRef, status: string, labels: string[], priority: number | null) {
+  return {
+    id: `${issue.owner}/${issue.repo}#${issue.number}`,
+    identifier: `${issue.owner}/${issue.repo}#${issue.number}`,
+    title: issue.title,
+    description: issue.body || null,
+    priority,
+    state: status,
+    branch_name: null,
+    url: issue.url,
+    labels
   };
 }
 
@@ -143,6 +178,11 @@ export class GhGitHubClient implements GitHubPort {
                     title
                     body
                     url
+                    labels(first: 50) {
+                      nodes {
+                        name
+                      }
+                    }
                     author {
                       login
                     }
@@ -215,9 +255,24 @@ export class GhGitHubClient implements GitHubPort {
             statusFieldId,
             statusOptionIds,
             status,
+            normalizedIssue: null,
             issue: null
           };
         }
+
+        const issue: IssueRef = {
+          owner: content.repository.owner.login,
+          repo: content.repository.name,
+          number: content.number,
+          title: content.title,
+          body: content.body ?? "",
+          url: content.url,
+          author: content.author?.login
+        };
+        const labels = (content.labels?.nodes ?? [])
+          .map((entry) => entry.name?.trim() ?? "")
+          .filter(Boolean);
+        const priority = projectPriority(node.fieldValues.nodes);
 
         return {
           projectItemId: node.id,
@@ -225,15 +280,8 @@ export class GhGitHubClient implements GitHubPort {
           statusFieldId,
           statusOptionIds,
           status,
-          issue: {
-            owner: content.repository.owner.login,
-            repo: content.repository.name,
-            number: content.number,
-            title: content.title,
-            body: content.body ?? "",
-            url: content.url,
-            author: content.author?.login
-          }
+          normalizedIssue: toNormalizedIssue(issue, status, labels, priority),
+          issue
         };
       })
       .filter((item) => item.issue !== null);
